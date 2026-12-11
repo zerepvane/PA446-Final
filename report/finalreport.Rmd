@@ -1,0 +1,252 @@
+---
+title: "Grocery Store Access & Racial Equity in Chicago Neighborhoods"
+author: "Vanessa Perez"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+library(tidyverse)
+library(rvest)
+library(scales)
+library(knitr)
+library(rpart)
+library(rpart.plot)
+neighborhoodgrocerydemo <- read_csv("../data/neighborhoodgrocerydemo.csv")
+```
+
+All throughout Chicago there can be visible differences seen between all 77 neighborhoods. There has been an issue of food deserts in communities. It is important to note that some communities receive more attention and also have easier access to purchase food. It led me to want to research the following question: **How does grocery store availability differ between the different neighborhoods and how do they differ between different majority demographics?**
+
+
+**Data Sources:**
+
+**City of Chicago Grocery Store Status Dataset ( June 2025):** Sourced from the Chicago Data Portal. It contains retail grocery store locations and their statuses. Filtered to only establishments that were open. Also used another dataset from Chicago Data Portal which had geolocation data for neighborhoods in Chicago. Used the lat/long numbers from Grocery stores in order to label each open grocery store with its respective location. There were 6 grocery stores that were near Chicago but are considered to be suburbs and those were excluded.
+
+**Wikipedia 2024 Community Area Demographics**: Scraped from the Community Areas of Chicago page to capture the 2024 population totals and racial/ethinic background by percentage. I was able to use this data in order to categorize each neighborhood by its largest racial/ethnic group.
+
+Starting off, I just used raw grocery store count in each neighborhood. I realized that there also may be more based on the population living in each neighborhood so I decided to adjust for population to find the amount of grocery stores per 10,000 residents. I kept both to see if there was any stark differences when comparing raw data vs the per capita.
+
+Below is a table that shows the amount of neighborhoods per majority race and the total amount of grocery stores. 
+
+```{r}
+race_summary <- neighborhoodgrocerydemo %>%
+  group_by(majority_race) %>%
+  summarise(
+    total_neighborhoods = n(),
+    total_stores = sum(grocery_store_count),
+    avg_stores_per_neighborhood = round(mean(grocery_store_count), 2),
+    median_stores = median(grocery_store_count),
+    neighborhoods_with_zero_stores = sum(grocery_store_count == 0)
+  )
+
+print(race_summary)
+```
+```{r raw bar graph}
+#Bar chart for avg grocery stores in Chicago 
+gsbarchart <- ggplot(race_summary, aes(x = majority_race, y = avg_stores_per_neighborhood, fill = majority_race)) +
+  geom_col(show.legend = FALSE) +
+  labs(
+    title = "Average Grocery Stores per Chicago Neighborhood by Majority Race",
+    x = "Largest Demographic Group",
+    y = "Average Number of Grocery Stores"
+  ) +
+  theme_minimal()
+
+print(gsbarchart)
+```
+
+```{r per capita bar}
+
+library(dplyr)
+
+url <- "https://en.wikipedia.org/wiki/Community_areas_of_Chicago"
+wikipage <- read_html(url) %>%
+  html_table() %>%
+  .[[2]] %>%
+  filter(Name != "Chicago") %>%
+  transmute(
+    neighborhood = toupper(trimws(Name)),
+    total_pop = as.numeric(gsub(",", "", `Total Population`)),
+    pct_white = as.numeric(`% White`),
+    pct_hispanic = as.numeric(`% Hispanic/Latino`),
+    pct_black = as.numeric(`% Black`),
+    pct_asian = as.numeric(`% Asian`)
+  )
+
+combined_per_capita <- neighborhoodgrocerydemo %>%
+  left_join(wikipage, by = "neighborhood") %>%
+  mutate(stores_per_10k = (grocery_store_count / total_pop) * 10000)
+
+# Summary table comparing per-capita rates by majority race
+per_capita_summary <- combined_per_capita %>%
+  group_by(majority_race) %>%
+  summarise(
+    neighborhoods = n(),
+    avg_stores_per_10k = round(mean(stores_per_10k), 2),
+    median_stores_per_10k = round(median(stores_per_10k), 2)
+  )
+
+print(per_capita_summary)
+
+
+#scatter used Ai to make it clearer and easier to understand
+ggplot(per_capita_summary, aes(x = reorder(majority_race, -avg_stores_per_10k), y = avg_stores_per_10k, fill = majority_race)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = avg_stores_per_10k), vjust = -0.5, size = 4, fontface = "bold") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(
+    title = "Average Grocery Stores per 10,000 Residents",
+    subtitle = "Across Chicago's 77 neighborhoods by largest demographic group",
+    x = NULL,
+    y = "Stores per 10,000 Residents"
+  ) +
+  theme_minimal(base_size = 12)
+
+```
+
+When looking at both bar charts. It is clear that in the 28 neighborhoods where Black residents are the majority, they had the lowest grocery store access. When adjusting per capita, those majority Black neighborhoods still had the lowest at 0.75 grocery stores per 10,000 residents. It was 1.09 in majority Hispanic and .89 in majority White neighborhoods. Confirming that Black communities in Chicago have lower grocery store availability.
+
+This can only say so much from those observations, I will test using a decision tree to see if a neighborhood's population size and racial compositon can predict whether it meets Chicago's median grocery access benchmark.
+
+```{r Machine Learning}
+library(rpart)
+library(rpart.plot)
+
+# 1pulldata
+
+ml_data <- combined_per_capita 
+
+#binary target (1 = >= median access, 0 = < median access)
+median_access <- median(ml_data$stores_per_10k)
+
+ml_clean <- ml_data %>%
+  mutate(adequate_access = if_else(stores_per_10k >= median_access, 1, 0)) %>%
+  filter(
+    !is.na(adequate_access),
+    !is.na(total_pop),
+    !is.na(pct_black),
+    !is.na(pct_hispanic),
+    !is.na(pct_asian),
+    !is.na(pct_white)
+  ) %>%
+  select(adequate_access, total_pop, pct_black, pct_hispanic, pct_asian, pct_white)
+
+# 80/20 Train-Test Split
+set.seed(77)
+train_idx <- sample(1:nrow(ml_clean), size = 0.80 * nrow(ml_clean))
+train_data <- ml_clean[train_idx, ]
+test_data  <- ml_clean[-train_idx, ]
+
+#Train Decision Trees
+tree_model_1 <- rpart(
+  adequate_access ~ total_pop,
+  data = train_data,
+  method = "class",
+  control = rpart.control(cp = 0.01, maxdepth = 4, minsplit = 8)
+)
+
+tree_model_2 <- rpart(
+  adequate_access ~ total_pop + pct_black + pct_hispanic + pct_asian + pct_white,
+  data = train_data,
+  method = "class",
+  control = rpart.control(cp = 0.01, maxdepth = 4, minsplit = 8)
+)
+
+# Model 1
+train_pred1 <- predict(tree_model_1, newdata = train_data, type = "class")
+pred1       <- predict(tree_model_1, newdata = test_data, type = "class")
+train_acc1  <- mean(train_pred1 == train_data$adequate_access)
+acc1        <- mean(pred1 == test_data$adequate_access)
+
+confusion1 <- table(
+  Actual = factor(test_data$adequate_access, levels = c(0, 1)),
+  Predicted = factor(pred1, levels = c(0, 1))
+)
+tp1 <- confusion1[2, 2]; tn1 <- confusion1[1, 1]; fp1 <- confusion1[1, 2]; fn1 <- confusion1[2, 1]
+sens1 <- tp1 / (tp1 + fn1)
+spec1 <- tn1 / (tn1 + fp1)
+
+# Model 2
+train_pred2 <- predict(tree_model_2, newdata = train_data, type = "class")
+pred2       <- predict(tree_model_2, newdata = test_data, type = "class")
+train_acc2  <- mean(train_pred2 == train_data$adequate_access)
+acc2        <- mean(pred2 == test_data$adequate_access)
+
+confusion2 <- table(
+  Actual = factor(test_data$adequate_access, levels = c(0, 1)),
+  Predicted = factor(pred2, levels = c(0, 1))
+)
+tp2 <- confusion2[2, 2]; tn2 <- confusion2[1, 1]; fp2 <- confusion2[1, 2]; fn2 <- confusion2[2, 1]
+sens2 <- tp2 / (tp2 + fn2)
+spec2 <- tn2 / (tn2 + fp2)
+
+#Comparison Table
+comparison <- data.frame(
+  Metric = c(
+    "Train Accuracy",
+    "Test Accuracy",
+    "Sensitivity",
+    "Specificity",
+    "Number of Predictors",
+    "First Split Variable",
+    "Complexity"
+  ),
+  Model_1_Population_Only = c(
+    paste0(round(train_acc1 * 100, 1), "%"),
+    paste0(round(acc1 * 100, 1), "%"),
+    paste0(round(sens1 * 100, 1), "%"),
+    paste0(round(spec1 * 100, 1), "%"),
+    "1",
+    as.character(tree_model_1$frame$var[1]),
+    "Simpler"
+  ),
+  Model_2_Population_Demographics = c(
+    paste0(round(train_acc2 * 100, 1), "%"),
+    paste0(round(acc2 * 100, 1), "%"),
+    paste0(round(sens2 * 100, 1), "%"),
+    paste0(round(spec2 * 100, 1), "%"),
+    "5",
+    as.character(tree_model_2$frame$var[1]),
+    "Slightly more complex"
+  )
+)
+
+# Display Model 1 (Population Only)
+rpart.plot(
+  tree_model_1,
+  type = 4,
+  extra = 104,
+  fallen.leaves = TRUE,
+  main = "Model 1 Decision Tree: Population Only (1 = Adequate Access, 0 = Low)"
+)
+
+# Display Model 2 (Population + Demographics)
+rpart.plot(
+  tree_model_2,
+  type = 4,
+  extra = 104,
+  fallen.leaves = TRUE,
+  main = "Model 2 Decision Tree: Population + Demographics (1 = Adequate Access, 0 = Low)"
+)
+
+# Display Model Comparison Table
+knitr::kable(comparison, caption = "Model Comparison: Population Only vs. Population + Demographics")
+
+```
+When looking at model 1, the first split happens at 56k residents.Neighborhoods with 56k or more are predicted to have adequate access. Neighborhoods between 25k to 56k mostly have less grocery stores. After having under 25k residents, they are split into smaller groups where they can either have enough stores or less 
+
+In model 2, the first split happens if there is 25% or more black population. If yes, they have less grocery stores.If  under 25% Black , it leans towards enough grocery stores. 
+
+In this case, a false positive would mean the model thinks it has plenty of grocery store access when it has fewer. City planners may miss a neighborhood that actually needs support. A false negative means the model predicts a neighborhood has low grocery store access when it at least has the median per 10k residents.City planners may spend money on a neighborhood that already has sufficient while others may struggle. 
+
+When comparing which model is best, I would say model 1. It has the higher test accuracy. Model 1 also has higher sensitivity. This is a small data set so it does make it harder to get more accurate predictions. 
+
+
+**Ethics & Reflection:**
+
+In regards to this research, it is important to note that Chicago are not restricted to shopping in a certain neighborhood. There may be a grocery store that is accessible to them but not technically in their neighborhood boundaries. It does not take away from the point that there are some neighborhoods with a minority population where there is a lesser amount of grocery store. For this research, my primary dataset for grocery stores has not been updated since 2025 so there may be grocery stores that have opened or closed down. The population data that was used was from 2024, there could have been some slight changes as well. They do not perfectly align. There are also different stores that people may visit that they use to buy their groceries as well. Not all grocery stores are created equal as well, there may be a small store that counts in a minority neighborhood but may not have the best or large selection as other grocery stores do. I do believe this needs to be presented stakeholders and it can be mentioned that there needs to be more attention brought to this issue.
+
+**Conclusion**
+
+When looking at my analysis and machine learning,it can be seen that grocery store access is unevenly distributed across Chicago. Black neighborhoods in Chicago are facing the largest per-capita shortages. I believe it is important to take this into account when recognizing what to open in these Chicago neighborhoods. In order to promote food equity and economic development, Chicago should prioritize these low-access to grocery store neighborhoods.
